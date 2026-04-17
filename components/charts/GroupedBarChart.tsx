@@ -39,7 +39,13 @@ export function GroupedBarChart({ title, height = 400 }: GroupedBarChartProps) {
     const segmentsFromSameType = advancedSegments.filter(
       (seg: any) => seg.type === filters.segmentType
     )
-    const hasUserSelectedSegments = segmentsFromSameType.length > 0
+    // Treat as "user narrowed segments" when advancedSegments lists this type OR when
+    // filters.segments is set but advancedSegments has no entry for this type (legacy /
+    // store only synced segments). Using only advancedSegments misses that case and forces
+    // aggregation level 2, which excludes all leaf rows when JSON has no level-2 nodes.
+    const hasUserSelectedSegments =
+      segmentsFromSameType.length > 0 ||
+      ((filters.segments?.length ?? 0) > 0 && segmentsFromSameType.length === 0)
 
     // Determine effective aggregation level for BOTH filtering and chart preparation
     // When user selects a parent segment (like "Parenteral"), we want to show its children
@@ -171,6 +177,13 @@ export function GroupedBarChart({ title, height = 400 }: GroupedBarChartProps) {
       }
     }
 
+    // prepareIntelligentMultiLevelData (effectiveAggregationLevel === null) always emits flat keys:
+    // geography-mode → one number per geography (sum of selected segment subtree); segment-mode → per segment.
+    // Stacked bars require "::" keys from prepareGroupedBarData. If we stack here, every Bar dataKey misses → blank chart.
+    if (effectiveAggregationLevel === null) {
+      isStacked = false
+    }
+
     let series: string[] = []
     let stackedSeries: { primary: string[], secondary: string[] } | null = null
 
@@ -262,8 +275,23 @@ export function GroupedBarChart({ title, height = 400 }: GroupedBarChartProps) {
         // Level 1 shows total aggregation - group by geography
         series = getUniqueGeographies(filtered)
       } else if (filters.viewMode === 'segment-mode') {
-        // For segment mode with Level 2 aggregation, extract keys from prepared data
-        series = extractSeriesFromPreparedData()
+        // Keys from prepared data; order matches user's segment selection when possible (volume may
+        // omit branches — prepareIntelligentMultiLevelData fills missing selected segments with 0).
+        const fromPrepared = extractSeriesFromPreparedData()
+        const selectedOrder = (filters.advancedSegments || [])
+          .filter((s: any) => s.type === filters.segmentType)
+          .map((s: any) => s.segment)
+        const legacyOrder =
+          selectedOrder.length === 0 && (filters.segments?.length ?? 0) > 0
+            ? [...(filters.segments || [])]
+            : []
+        const order = selectedOrder.length > 0 ? selectedOrder : legacyOrder
+        if (order.length > 0) {
+          const rest = fromPrepared.filter((k) => !order.includes(k))
+          series = [...order, ...rest]
+        } else {
+          series = fromPrepared
+        }
       } else {
         // Geography mode - use selected geographies when Global data is used as fallback
         const hasNonGlobalSelection = filters.geographies.some(g => g !== 'Global')

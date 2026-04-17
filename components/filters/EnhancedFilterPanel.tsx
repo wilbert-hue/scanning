@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useDashboardStore } from '@/lib/store'
 import { GeographyMultiSelect } from './GeographyMultiSelect'
 import { BusinessTypeFilter } from './BusinessTypeFilter'
@@ -8,6 +8,14 @@ import { YearRangeSlider } from './YearRangeSlider'
 import { AggregationLevelSelector } from './AggregationLevelSelector'
 import { CascadeFilter } from './CascadeFilter'
 import { X, Plus, MapPin, Tag } from 'lucide-react'
+import {
+  filterSegmentTypesForGeography,
+  getByRegionMacroSelectableRegions,
+} from '@/lib/segment-type-options'
+import {
+  collectAllowedSegmentLabelsForType,
+  pruneHierarchyToAllowedLabels,
+} from '@/lib/filter-hierarchy-by-data'
 
 interface SelectedSegmentItem {
   type: string
@@ -18,7 +26,7 @@ interface SelectedSegmentItem {
 export function EnhancedFilterPanel() {
   const { data, filters, updateFilters } = useDashboardStore()
   const [selectedSegmentType, setSelectedSegmentType] = useState<string>(
-    filters.segmentType || (data?.dimensions?.segments ? Object.keys(data.dimensions.segments)[0] : 'By Technology')
+    filters.segmentType || (data?.dimensions?.segments ? Object.keys(data.dimensions.segments)[0] : 'By Component')
   )
   const [selectedSegments, setSelectedSegments] = useState<SelectedSegmentItem[]>([])
   const [currentSegmentSelection, setCurrentSegmentSelection] = useState<string>('')
@@ -83,6 +91,48 @@ export function EnhancedFilterPanel() {
     }
   }, [filters.businessType, selectedSegmentType, hasB2BSegmentation, selectedSegments.length])
 
+  const segmentTypes = useMemo(() => {
+    if (!data?.dimensions?.segments) return [] as string[]
+    const base = filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+    if (filters.dataType === 'volume') {
+      const volumeRecords = data.data.volume.geography_segment_matrix
+      const volumeSegTypes = new Set(volumeRecords.map((r) => r.segment_type))
+      const filtered = base.filter((type) => volumeSegTypes.has(type))
+      return filtered.length > 0 ? filtered : base
+    }
+    return base
+  }, [data, filters.geographies, filters.dataType])
+
+  /** Labels that actually exist in the active dataset (value vs volume) for this segment type — hide picker options with no rows. */
+  const allowedLabelsForSegmentType = useMemo(() => {
+    if (!data) return null as Set<string> | null
+    const isRegionalSegment =
+      selectedSegmentType === 'By Region' ||
+      selectedSegmentType === 'By State' ||
+      selectedSegmentType === 'By Country'
+    if (isRegionalSegment) return null
+    const dt = filters.dataType === 'volume' ? 'volume' : 'value'
+    const matrix = data.data[dt]?.geography_segment_matrix
+    if (!matrix?.length) return null
+    return collectAllowedSegmentLabelsForType(matrix, selectedSegmentType)
+  }, [data, filters.dataType, selectedSegmentType])
+
+  useEffect(() => {
+    if (!data?.dimensions?.segments) return
+    if (segmentTypes.length === 0) return
+    if (segmentTypes.includes(filters.segmentType || '')) return
+    const next = segmentTypes[0]
+    setSelectedSegmentType(next)
+    updateFilters({
+      segmentType: next,
+      segments: [],
+      advancedSegments: [],
+    } as any)
+  }, [data, filters.segmentType, segmentTypes, updateFilters])
+
   // Use business-type specific hierarchy if available, otherwise use main hierarchy
   let hierarchy = segmentDimension?.hierarchy || {}
   if (hasB2BSegmentation) {
@@ -91,6 +141,10 @@ export function EnhancedFilterPanel() {
     } else if (filters.businessType === 'B2C' && segmentDimension?.b2c_hierarchy) {
       hierarchy = segmentDimension.b2c_hierarchy
     }
+  }
+
+  if (allowedLabelsForSegmentType && allowedLabelsForSegmentType.size > 0) {
+    hierarchy = pruneHierarchyToAllowedLabels(hierarchy, allowedLabelsForSegmentType)
   }
   
   // Filter available segments based on business type hierarchy
@@ -150,6 +204,18 @@ export function EnhancedFilterPanel() {
         }
       })
       availableSegments = Array.from(allSegmentsFromHierarchy)
+    }
+  }
+
+  if (allowedLabelsForSegmentType && allowedLabelsForSegmentType.size > 0) {
+    availableSegments = availableSegments.filter((s) => allowedLabelsForSegmentType.has(s))
+  }
+
+  if (selectedSegmentType === 'By Region') {
+    const macroRegions = getByRegionMacroSelectableRegions(hierarchy)
+    if (macroRegions.length > 0) {
+      hierarchy = {}
+      availableSegments = macroRegions
     }
   }
   
@@ -245,19 +311,42 @@ export function EnhancedFilterPanel() {
     updateFilters({ geographies: [] })
   }
 
-  if (!data) return null
+  // Drop segment chips that have no rows in the active dataset (e.g. Software when only Value has that branch)
+  useEffect(() => {
+    if (!data || !allowedLabelsForSegmentType || allowedLabelsForSegmentType.size === 0) return
+    if (
+      selectedSegmentType === 'By Region' ||
+      selectedSegmentType === 'By State' ||
+      selectedSegmentType === 'By Country'
+    ) {
+      return
+    }
 
-  // Get all segment types
-  // For volume mode, only show segment types that have actual volume records
-  const allSegmentTypes = Object.keys(data.dimensions.segments)
-  const segmentTypes = filters.dataType === 'volume'
-    ? (() => {
-        const volumeRecords = data.data.volume.geography_segment_matrix
-        const volumeSegTypes = new Set(volumeRecords.map(r => r.segment_type))
-        const filtered = allSegmentTypes.filter(type => volumeSegTypes.has(type))
-        return filtered.length > 0 ? filtered : allSegmentTypes
-      })()
-    : allSegmentTypes
+    const next = selectedSegments.filter(
+      (item) =>
+        item.type !== selectedSegmentType || allowedLabelsForSegmentType.has(item.segment)
+    )
+    if (next.length === selectedSegments.length) return
+
+    setSelectedSegments(next)
+    updateFilters({
+      segments: next.map((s) => s.segment),
+      segmentType: selectedSegmentType || '',
+      advancedSegments: next,
+      aggregationLevel:
+        filters.aggregationLevel !== undefined ? filters.aggregationLevel : null,
+    } as any)
+  }, [
+    allowedLabelsForSegmentType,
+    selectedSegmentType,
+    filters.dataType,
+    selectedSegments,
+    data,
+    updateFilters,
+    filters.aggregationLevel,
+  ])
+
+  if (!data) return null
 
   return (
     <div className="bg-white rounded-lg shadow-sm p-2.5 space-y-2">
@@ -374,8 +463,9 @@ export function EnhancedFilterPanel() {
               // Update store - this will trigger save/restore of geography filters
               updateFilters({ 
                 segmentType: newSegmentType,
-                segments: [] // Clear segments when type changes
-              })
+                segments: [],
+                advancedSegments: [],
+              } as any)
             }}
             className="w-full px-3 py-2 border border-gray-300 rounded-md text-black"
           >

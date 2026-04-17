@@ -1,9 +1,13 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useDashboardStore } from '@/lib/store'
 import { BusinessTypeFilter } from './BusinessTypeFilter'
 import { X, Plus } from 'lucide-react'
+import {
+  filterSegmentTypesForGeography,
+  getByRegionMacroSelectableRegions,
+} from '@/lib/segment-type-options'
 
 interface SelectedSegmentItem {
   type: string
@@ -14,7 +18,7 @@ interface SelectedSegmentItem {
 export function CompactFilterPanel() {
   const { data, filters, updateFilters } = useDashboardStore()
   const [selectedSegmentType, setSelectedSegmentType] = useState<string>(
-    filters.segmentType || (data?.dimensions?.segments ? Object.keys(data.dimensions.segments)[0] : 'By Technology')
+    filters.segmentType || (data?.dimensions?.segments ? Object.keys(data.dimensions.segments)[0] : 'By Component')
   )
   const [selectedSegments, setSelectedSegments] = useState<SelectedSegmentItem[]>([])
   const [currentSegmentSelection, setCurrentSegmentSelection] = useState<string>('')
@@ -28,6 +32,32 @@ export function CompactFilterPanel() {
       setSelectedSegmentType(firstSegmentType)
     }
   }, [filters.segmentType, data])
+
+  const segmentTypes = useMemo(() => {
+    if (!data?.dimensions?.segments) return [] as string[]
+    return filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+  }, [data, filters.geographies])
+
+  useEffect(() => {
+    if (!data?.dimensions?.segments) return
+    const types = filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+    if (types.includes(filters.segmentType)) return
+    const next = types[0]
+    if (next) {
+      setSelectedSegmentType(next)
+      updateFilters({
+        segmentType: next,
+        segments: [],
+        advancedSegments: [],
+      } as any)
+    }
+  }, [data, filters.geographies, filters.segmentType, updateFilters])
   
   // Check if this segment type has B2B/B2C segmentation
   const segmentDimension = data?.dimensions?.segments?.[selectedSegmentType]
@@ -46,8 +76,6 @@ export function CompactFilterPanel() {
       setCurrentSegmentSelection('')
     }
   }, [filters.businessType, selectedSegmentType, hasB2BSegmentation, selectedSegments.length])
-
-  if (!data) return null
 
   // Use business-type specific hierarchy if available, otherwise use main hierarchy
   let hierarchy = segmentDimension?.hierarchy || {}
@@ -103,10 +131,14 @@ export function CompactFilterPanel() {
   } else {
     availableSegments = segmentDimension?.items || []
   }
-  
-  // Get all available segment types
-  const allSegmentTypes = Object.keys(data.dimensions.segments)
-  const segmentTypes = allSegmentTypes
+
+  if (selectedSegmentType === 'By Region') {
+    const macroRegions = getByRegionMacroSelectableRegions(hierarchy)
+    if (macroRegions.length > 0) {
+      hierarchy = {}
+      availableSegments = macroRegions
+    }
+  }
   
   // Build hierarchical options for the select
   const getHierarchicalOptions = () => {
@@ -212,6 +244,8 @@ export function CompactFilterPanel() {
     } as any)
   }
 
+  if (!data) return null
+
   return (
     <div className="bg-white rounded-lg shadow-sm p-3 space-y-2.5">
       {/* Data Type */}
@@ -276,9 +310,9 @@ export function CompactFilterPanel() {
           className="w-full px-2 py-1 text-xs text-black border border-gray-300 rounded mt-1"
           size={3}
         >
-          {data.dimensions.geographies.global && data.dimensions.geographies.global.length > 0 && (
-            <option value={data.dimensions.geographies.global[0]}>{data.dimensions.geographies.global[0]}</option>
-          )}
+          {data.dimensions.geographies.global?.map((g) => (
+            <option key={g} value={g}>{g}</option>
+          ))}
           {data.dimensions.geographies.regions.map(region => (
             <optgroup key={region} label={region}>
               <option value={region}>{region}</option>
@@ -341,8 +375,9 @@ export function CompactFilterPanel() {
                 // Update store - this will trigger save/restore of geography filters
                 updateFilters({ 
                   segmentType: newSegmentType,
-                  segments: [] // Clear segments when type changes
-                })
+                  segments: [],
+                  advancedSegments: [],
+                } as any)
               }}
               className="flex-1 px-2 py-1 text-xs text-black border border-gray-300 rounded"
             >

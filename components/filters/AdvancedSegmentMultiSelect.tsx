@@ -3,6 +3,11 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
 import { useDashboardStore } from '@/lib/store'
 import { Check, ChevronDown, X } from 'lucide-react'
+import {
+  filterSegmentTypesForGeography,
+  getByRegionMacroSelectableRegions,
+  isGeoMirrorSegmentType,
+} from '@/lib/segment-type-options'
 
 interface SelectedSegment {
   type: string
@@ -82,10 +87,30 @@ export function AdvancedSegmentMultiSelect() {
     return selectedSegments.filter(s => s.type === type).length
   }
 
+  const segmentTypes = useMemo(() => {
+    if (!data?.dimensions?.segments) return [] as string[]
+    return filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+  }, [data, filters.geographies])
+
+  useEffect(() => {
+    if (!data?.dimensions?.segments) return
+    if ((filters.geographies || []).includes('Global')) return
+    const fromStore = (filters.advancedSegments as SelectedSegment[] | undefined) || []
+    const updated = fromStore.filter((s) => !isGeoMirrorSegmentType(s.type))
+    if (updated.length === fromStore.length) return
+    setSelectedSegments(updated)
+    updateFilters({
+      segments: updated.map((s) => s.segment),
+      advancedSegments: updated,
+    } as any)
+  }, [data, filters.geographies, filters.advancedSegments, updateFilters])
+
   if (!data) return null
 
   const totalSelected = selectedSegments.length
-  const segmentTypes = Object.keys(allSegmentOptions)
 
   return (
     <div className="space-y-4" ref={dropdownRef}>
@@ -127,6 +152,15 @@ export function AdvancedSegmentMultiSelect() {
             {segmentTypes.map(segType => {
               const segments = allSegmentOptions[segType]
               const selectedCount = getSelectedCountByType(segType)
+              const segmentLabels =
+                segType === 'By Region'
+                  ? (() => {
+                      const macro = getByRegionMacroSelectableRegions(
+                        segments?.hierarchy || {}
+                      )
+                      return macro.length > 0 ? macro : segments?.items || []
+                    })()
+                  : segments?.items || []
               
               return (
                 <div key={segType} className="border-b last:border-b-0">
@@ -152,7 +186,7 @@ export function AdvancedSegmentMultiSelect() {
                   
                   {/* Segments under this type */}
                   <div className="max-h-40 overflow-y-auto">
-                    {segments.items.map((segment: string) => (
+                    {segmentLabels.map((segment: string) => (
                       <label
                         key={`${segType}::${segment}`}
                         className="flex items-center px-4 py-2 hover:bg-blue-50 cursor-pointer"

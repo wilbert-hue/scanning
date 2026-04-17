@@ -1,13 +1,14 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { Zap, TrendingUp, Globe, Target, BarChart3, Save, Trash2, ChevronDown, ChevronUp } from 'lucide-react'
 import { useDashboardStore } from '@/lib/store'
 import { FilterState } from '@/lib/types'
-import { 
-  createTopMarketFilters, 
-  createGrowthLeadersFilters, 
-  createEmergingMarketsFilters 
+import {
+  createTopMarketFilters,
+  createGrowthLeadersFilters,
+  createEmergingMarketsFilters,
+  createFullComparisonFilters,
 } from '@/lib/preset-utils'
 
 interface FilterPreset {
@@ -35,6 +36,7 @@ export function FilterPresets() {
     const topMarketFilters = createTopMarketFilters(data)
     const growthLeadersFilters = createGrowthLeadersFilters(data)
     const emergingMarketsFilters = createEmergingMarketsFilters(data)
+    const fullComparisonFilters = createFullComparisonFilters(data)
 
     return [
   {
@@ -63,11 +65,7 @@ export function FilterPresets() {
     name: 'Full Comparison',
     description: 'All regions and segments matrix view',
     icon: <BarChart3 className="h-4 w-4" />,
-    filters: {
-      viewMode: 'matrix',
-      yearRange: [2023, 2027],
-      dataType: 'value',
-    }
+    filters: fullComparisonFilters,
   },
 ]
   }, [data])
@@ -79,6 +77,8 @@ export function FilterPresets() {
     // Clear advancedSegments to prevent stale selections from interfering
     // Presets use the segments array, not advancedSegments
     ;(newFilters as any).advancedSegments = []
+    // Clear B2B/B2C plane so presets don't inherit a stale business type from another segment type
+    Object.assign(newFilters, { businessType: undefined })
 
     // If preset doesn't specify certain filters, keep current ones
     if (!newFilters.geographies && filters.geographies.length > 0) {
@@ -128,8 +128,7 @@ export function FilterPresets() {
     localStorage.setItem('marketAnalysisPresets', JSON.stringify(updated))
   }
 
-  // Load custom presets from localStorage on mount
-  useState(() => {
+  useEffect(() => {
     const saved = localStorage.getItem('marketAnalysisPresets')
     if (saved) {
       try {
@@ -138,7 +137,7 @@ export function FilterPresets() {
         console.error('Error loading custom presets:', e)
       }
     }
-  })
+  }, [])
 
   if (!data) return null
 

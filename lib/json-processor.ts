@@ -862,18 +862,17 @@ async function processSegmentTypeAsync(
               }
             }
 
-            // Build the rest of the hierarchy
+            // Path-scoped edges only: parent segment names repeat under different roots (e.g. Cross
+            // Technology vs Retail Format). Key = path to parent "A::B::C" — never merge by label alone.
             segmentPath.forEach((seg, index) => {
-              if (seg && seg.trim() !== '') { // Only add non-empty segments
+              if (seg && seg.trim() !== '') {
                 if (index === 0) {
                   // Already handled above
                 } else {
-                  const parent = segmentPath[index - 1]
-                  if (parent && parent.trim() !== '') {
-                    if (!hierarchy[parent]) hierarchy[parent] = []
-                    if (!hierarchy[parent].includes(seg)) {
-                      hierarchy[parent].push(seg)
-                    }
+                  const pathToParent = segmentPath.slice(0, index).join('::')
+                  if (!hierarchy[pathToParent]) hierarchy[pathToParent] = []
+                  if (!hierarchy[pathToParent].includes(seg)) {
+                    hierarchy[pathToParent].push(seg)
                   }
                 }
               }
@@ -1404,8 +1403,8 @@ export async function processJsonDataAsync(
         (geo: any) => geo && typeof geo === 'object' && geo[geoSegType]
       )
       if (hasGeoSegType) {
-        console.log(`Processing geography segment type: ${geoSegType} (for geography records only)`)
-        const { records: geoRecords } = await processSegmentTypeAsync(
+        console.log(`Processing geography segment type: ${geoSegType} (geography breakdown + dimension)`)
+        const { segmentDimension, records: geoRecords } = await processSegmentTypeAsync(
           structureData,
           valueData,
           volumeData,
@@ -1414,6 +1413,7 @@ export async function processJsonDataAsync(
           allYears,
           segmentTypeIndex
         )
+        segments[geoSegType] = segmentDimension
         valueRecords.push(...geoRecords)
         await new Promise(resolve => setImmediate(resolve))
       }
@@ -1472,7 +1472,7 @@ export async function processJsonDataAsync(
     
     // Build metadata
     const metadata: Metadata = {
-      market_name: 'Normothermic Machine Perfusion Market',
+      market_name: 'Retail Self Scanning Solutions Market',
       market_type: 'Market Analysis',
       industry: 'Healthcare & Pharmaceuticals',
       years: allYears,

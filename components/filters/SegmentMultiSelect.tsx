@@ -3,6 +3,10 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
 import { useDashboardStore } from '@/lib/store'
 import { Check, ChevronDown } from 'lucide-react'
+import {
+  filterSegmentTypesForGeography,
+  getByRegionMacroSelectableRegions,
+} from '@/lib/segment-type-options'
 
 export function SegmentMultiSelect() {
   const { data, filters, updateFilters } = useDashboardStore()
@@ -46,6 +50,18 @@ export function SegmentMultiSelect() {
         hierarchy = segmentDimension.b2b_hierarchy
       } else if (filters.businessType === 'B2C' && segmentDimension?.b2c_hierarchy) {
         hierarchy = segmentDimension.b2c_hierarchy
+      }
+    }
+
+    if (filters.segmentType === 'By Region') {
+      const macroRegions = getByRegionMacroSelectableRegions(hierarchy)
+      if (macroRegions.length > 0) {
+        return macroRegions.map((name, index) => ({
+          name,
+          level: 0,
+          isParent: false,
+          uniqueKey: `${name}::${index}`,
+        }))
       }
     }
     
@@ -191,16 +207,39 @@ export function SegmentMultiSelect() {
   const handleSegmentTypeChange = (type: string) => {
     updateFilters({ 
       segmentType: type,
-      segments: [] // Clear segments when type changes
-    })
+      segments: [],
+      advancedSegments: [],
+    } as any)
   }
+
+  const segmentTypes = useMemo(() => {
+    if (!data?.dimensions?.segments) return [] as string[]
+    return filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+  }, [data, filters.geographies])
+
+  useEffect(() => {
+    if (!data?.dimensions?.segments) return
+    const types = filterSegmentTypesForGeography(
+      Object.keys(data.dimensions.segments),
+      filters.geographies || []
+    )
+    if (types.includes(filters.segmentType)) return
+    const next = types[0]
+    if (next) {
+      updateFilters({
+        segmentType: next,
+        segments: [],
+        advancedSegments: [],
+      } as any)
+    }
+  }, [data, filters.geographies, filters.segmentType, updateFilters])
 
   if (!data) return null
 
   const selectedCount = filters.segments.length
-  // Get all available segment types
-  const allSegmentTypes = Object.keys(data.dimensions.segments)
-  const segmentTypes = allSegmentTypes
 
   return (
     <div className="space-y-4" ref={dropdownRef}>

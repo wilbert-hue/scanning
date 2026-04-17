@@ -139,6 +139,207 @@ export function determineAggregationLevel(
   return maxDepth
 }
 
+/** True if `seg` appears anywhere in the segment hierarchy (parent path) for this record. */
+function hierarchyMatchesSelectedSegment(
+  hierarchy: DataRecord['segment_hierarchy'],
+  seg: string
+): boolean {
+  return (
+    hierarchy.level_1 === seg ||
+    hierarchy.level_2 === seg ||
+    hierarchy.level_3 === seg ||
+    hierarchy.level_4 === seg ||
+    hierarchy.level_5 === seg
+  )
+}
+
+/** Same label appears under Fixed-Position vs Mobile (Cross Value × Technology) — do not match both. */
+const CROSS_DUPLICATE_TECH_LABELS = new Set([
+  'Barcode-Based Fixed Kiosks',
+  'RFID-Based Fixed Kiosks',
+  'Computer Vision / AI-Based Fixed Kiosks',
+])
+const FIXED_POSITION_CROSS = 'Fixed-Position Self-Scanning Kiosks'
+const MOBILE_CROSS = 'Mobile Self-Scanning Solutions'
+const CROSS_VALUE_MOBILE_SUFFIX = ' (Mobile)'
+
+/**
+ * Cross Value: "Barcode-Based Fixed Kiosks" (etc.) exists under Fixed-Position and under Mobile.
+ * Matching by name alone sums both (~1695 + ~220). Tie hierarchy match to level_2 parent, or use
+ * "… (Mobile)" after JSON import rename for the Mobile branch.
+ */
+function crossValueHierarchyMatchesSelectedSegment(
+  record: DataRecord,
+  selectedSegment: string
+): boolean {
+  const h = record.segment_hierarchy
+  if (selectedSegment.endsWith(CROSS_VALUE_MOBILE_SUFFIX)) {
+    const base = selectedSegment.slice(0, -CROSS_VALUE_MOBILE_SUFFIX.length).trim()
+    if (!CROSS_DUPLICATE_TECH_LABELS.has(base)) {
+      return hierarchyMatchesSelectedSegment(h, selectedSegment)
+    }
+    // Renamed JSON uses "… (Mobile)" in hierarchy; legacy data matches base + Mobile parent only.
+    return (
+      hierarchyMatchesSelectedSegment(h, selectedSegment) ||
+      (hierarchyMatchesSelectedSegment(h, base) && h.level_2 === MOBILE_CROSS)
+    )
+  }
+  if (CROSS_DUPLICATE_TECH_LABELS.has(selectedSegment)) {
+    return (
+      hierarchyMatchesSelectedSegment(h, selectedSegment) && h.level_2 === FIXED_POSITION_CROSS
+    )
+  }
+  return hierarchyMatchesSelectedSegment(h, selectedSegment)
+}
+
+function hierarchyMatchForFilter(
+  record: DataRecord,
+  selectedSeg: string,
+  segmentType: string
+): boolean {
+  if (segmentType === 'Cross Value') {
+    return crossValueHierarchyMatchesSelectedSegment(record, selectedSeg)
+  }
+  return hierarchyMatchesSelectedSegment(record.segment_hierarchy, selectedSeg)
+}
+
+/**
+ * Exclude a leaf row only when a selected strict ancestor has its own aggregated record
+ * (same geography + segment type). If the JSON only has leaf-level years, there is no
+ * aggregated parent — excluding leaves would drop all data (empty charts).
+ */
+function shouldExcludeLeafBecauseParentAggregatedExists(
+  allRecords: DataRecord[],
+  record: DataRecord,
+  selectedSegments: string[],
+  segmentType: string
+): boolean {
+  if (record.is_aggregated) return false
+  const h = record.segment_hierarchy
+  const path = [h.level_1, h.level_2, h.level_3, h.level_4, h.level_5].filter(
+    (x): x is string => !!x && String(x).trim() !== ''
+  )
+  if (path.length === 0) return false
+
+  for (const sel of selectedSegments) {
+    if (record.segment === sel) continue
+    const idx = path.indexOf(sel)
+    if (idx === -1) continue
+    // Strict ancestor only (not the leaf row's segment name in the path)
+    if (idx >= path.length - 1) continue
+
+    const hasAggregatedParent = allRecords.some(
+      r =>
+        r.geography === record.geography &&
+        r.segment_type === segmentType &&
+        r.is_aggregated === true &&
+        r.segment === sel
+    )
+    if (hasAggregatedParent) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Same resolution as filterData: prefer advancedSegments for the active segment type,
+ * otherwise filters.segments (store may only sync the segments array).
+ */
+function getSelectedSegmentNamesForSegmentType(
+  filters: FilterState & { advancedSegments?: any[] }
+): string[] {
+  const advanced = filters.advancedSegments || []
+  const fromAdvanced = advanced
+    .filter((seg: any) => seg.type === filters.segmentType)
+    .map((seg: any) => seg.segment)
+  if (fromAdvanced.length > 0) {
+    return fromAdvanced
+  }
+  return filters.segments?.length ? [...filters.segments] : []
+}
+
+/**
+ * Among selected segments that match this record, use the deepest in the hierarchy path
+ * so parent selections (Hardware / Software / Services) roll up all leaves into 3 series,
+ * and a more specific selection (e.g. Kiosk Scanner Devices) rolls up under that name.
+ */
+const CROSS_VALUE_BY_PRODUCT_TECH = 'Cross - By Product Type By Technology'
+const CROSS_VALUE_BY_PRODUCT_RETAIL = 'Cross - By Product Type, by Retail Format'
+
+/**
+ * Cross Mastersheet exposes the same market under two hierarchies (technology vs retail format).
+ * Keeping both makes parent/segment aggregation sum duplicate totals (~2×). When both roots
+ * appear in the filtered set, keep only the Product × Technology tree (canonical for cross value).
+ */
+function dedupeCrossValuePerspective(records: DataRecord[]): DataRecord[] {
+  const hasTech = records.some((r) => r.segment_hierarchy?.level_1 === CROSS_VALUE_BY_PRODUCT_TECH)
+  const hasRetail = records.some((r) => r.segment_hierarchy?.level_1 === CROSS_VALUE_BY_PRODUCT_RETAIL)
+  if (!hasTech || !hasRetail) {
+    return records
+  }
+  return records.filter((r) => r.segment_hierarchy?.level_1 === CROSS_VALUE_BY_PRODUCT_TECH)
+}
+
+/**
+ * For "Level 2" chart/table roll-up, map each leaf to its first *product* parent.
+ * - By Component: level_1 is Hardware / Software / Services (correct parent).
+ * - Cross Value: level_1 is the cross dimension (× Technology or × Retail); the first
+ *   product split is level_2 (e.g. Fixed-Position vs Mobile). Rolling leaves up to
+ *   level_1 would merge the entire cross tree into one bar and inflate totals.
+ */
+function getLevel2AggregationParent(record: DataRecord): string | null {
+  const h = record.segment_hierarchy
+  if (!h?.level_1?.trim() || !h?.level_2?.trim()) return null
+  const l1 = h.level_1.trim()
+  if (l1 === CROSS_VALUE_BY_PRODUCT_TECH || l1 === CROSS_VALUE_BY_PRODUCT_RETAIL) {
+    return h.level_2.trim()
+  }
+  return l1
+}
+
+function recordSeriesDedupeKey(r: DataRecord): string {
+  const h = r.segment_hierarchy
+  return [
+    r.geography,
+    r.segment,
+    r.segment_type,
+    h?.level_1,
+    h?.level_2,
+    h?.level_3,
+    h?.level_4,
+    h?.level_5,
+    r.is_aggregated ? 'A' : 'L',
+    String(r.aggregation_level ?? ''),
+  ].join('|')
+}
+
+function findDeepestMatchingSelectedSegment(
+  record: DataRecord,
+  selectedSegments: string[]
+): string | null {
+  if (selectedSegments.length === 0) return null
+  const h = record.segment_hierarchy
+  const path = [h.level_1, h.level_2, h.level_3, h.level_4, h.level_5].filter(
+    (x): x is string => !!x && String(x).trim() !== ''
+  )
+  if (path.length === 0) {
+    return selectedSegments.includes(record.segment) ? record.segment : null
+  }
+  const fullPath =
+    path[path.length - 1] === record.segment ? path : [...path, record.segment]
+  let best: string | null = null
+  let bestIdx = -1
+  for (const sel of selectedSegments) {
+    const idx = fullPath.indexOf(sel)
+    if (idx >= 0 && idx > bestIdx) {
+      bestIdx = idx
+      best = sel
+    }
+  }
+  return best
+}
+
 /**
  * Filter data records based on current filter state
  * Now with automatic aggregation level detection
@@ -229,7 +430,7 @@ export function filterData(
     }
   }
 
-  const filtered = data.filter((record) => {
+  let filtered = data.filter((record) => {
     // 1. Geography filter - enhanced to handle parent-child relationships
     // In geography mode, when a parent geography is selected (e.g., "North America"),
     // also include records from child geographies (e.g., "U.S.", "Canada")
@@ -397,24 +598,24 @@ export function filterData(
               }
             }
           } else {
-            // Check if this leaf's parent is one of the explicitly selected segments
-            // If so, the aggregated parent record is already included - skip the leaf to avoid double-counting
             const hierarchy = record.segment_hierarchy
-            const parentIsSelected = selectedLevel1Segments.some(selectedSeg =>
-              hierarchy.level_1 === selectedSeg
-            )
 
-            if (parentIsSelected && !isExplicitlySelectedSegment) {
-              // Parent aggregated record is already included - exclude this leaf child
-              // BUT if this leaf IS the explicitly selected segment (flat segment with no children),
-              // include it because there's no separate aggregated parent record for flat segments
+            // Only skip leaf rows when an aggregated parent row exists for a selected ancestor.
+            // Leaf-only JSON (no parent year nodes) must keep all descendant leaves.
+            if (
+              !isExplicitlySelectedSegment &&
+              shouldExcludeLeafBecauseParentAggregatedExists(
+                data,
+                record,
+                selectedLevel1Segments,
+                filters.segmentType
+              )
+            ) {
               return false
             }
 
-            // For other cases, check if this leaf belongs to any selected segment
             const belongsToSelectedSegment = selectedLevel1Segments.some(selectedSeg =>
-              hierarchy.level_1 === selectedSeg ||
-              hierarchy.level_2 === selectedSeg ||
+              hierarchyMatchForFilter(record, selectedSeg, filters.segmentType) ||
               record.segment === selectedSeg
             )
 
@@ -490,11 +691,7 @@ export function filterData(
 
           // Check if the selected segment is at any level in this record's hierarchy
           // This allows selecting a parent segment to include all its children
-          const hierarchyMatch = hierarchy.level_1 === seg.segment ||
-              hierarchy.level_2 === seg.segment ||
-              hierarchy.level_3 === seg.segment ||
-              hierarchy.level_4 === seg.segment ||
-              (hierarchy.level_5 && hierarchy.level_5 === seg.segment)
+          const hierarchyMatch = hierarchyMatchForFilter(record, seg.segment, filters.segmentType)
 
           if (hierarchyMatch) {
             console.log('🔍 SEGMENT FILTER: Hierarchy match:', {
@@ -541,14 +738,7 @@ export function filterData(
           // ALWAYS check hierarchy for parent segment matching
           // This handles cases like: User selects "Parenteral" but records have segment="Intravenous"
           const hierarchy = record.segment_hierarchy
-          // Check if the selected segment is at any level in this record's hierarchy
-          return (
-            hierarchy.level_1 === selectedSegment ||
-            hierarchy.level_2 === selectedSegment ||
-            hierarchy.level_3 === selectedSegment ||
-            hierarchy.level_4 === selectedSegment ||
-            (hierarchy.level_5 && hierarchy.level_5 === selectedSegment)
-          )
+          return hierarchyMatchForFilter(record, selectedSegment, filters.segmentType)
         })
       }
     }
@@ -690,7 +880,11 @@ export function filterData(
       })
     }
   }
-  
+
+  if (filters.segmentType === 'Cross Value') {
+    filtered = dedupeCrossValuePerspective(filtered)
+  }
+
   return filtered
 }
 
@@ -706,11 +900,7 @@ export function prepareGroupedBarData(
   const { yearRange, viewMode, geographies, segments, aggregationLevel } = filters
   const [startYear, endYear] = yearRange
 
-  // Get selected segments for aggregation
-  const advancedSegments = filters.advancedSegments || []
-  const selectedSegmentNames = advancedSegments
-    .filter((seg: any) => seg.type === filters.segmentType)
-    .map((seg: any) => seg.segment)
+  const selectedSegmentNames = getSelectedSegmentNamesForSegmentType(filters)
 
   // Determine effective aggregation level (same logic as filterData)
   // This ensures chart data preparation uses the same level detection
@@ -721,10 +911,7 @@ export function prepareGroupedBarData(
   const hasUserSelectedSegments = selectedSegmentNames.length > 0
 
   if (effectiveAggregationLevel === null || effectiveAggregationLevel === undefined) {
-    const segmentsFromSameType = advancedSegments.filter(
-      (seg: any) => seg.type === filters.segmentType
-    )
-    const hasSegmentsForCurrentType = segmentsFromSameType.length > 0
+    const hasSegmentsForCurrentType = selectedSegmentNames.length > 0
 
     if (!hasSegmentsForCurrentType) {
       // No segments selected for this segment type - default to Level 2 (show parent segments)
@@ -806,17 +993,11 @@ export function prepareGroupedBarData(
         const segment = record.segment
         allSegments.add(segment)
 
-        // Check segment_hierarchy - level_1 is the first segment in the path
-        // level_2 would be the second segment (sub-segment)
-        const level1 = record.segment_hierarchy?.level_1
-        const level2 = record.segment_hierarchy?.level_2
-
-        // If this record has both level_1 and level_2, then level_1 is a parent
-        if (level1 && level2 && level1.trim() !== '' && level2.trim() !== '') {
-          segmentsWithChildren.add(level1)
-          // Map the current segment to its level_1 parent if it's different
-          if (segment !== level1) {
-            childToParentMap.set(segment, level1)
+        const rollupParent = getLevel2AggregationParent(record)
+        if (rollupParent) {
+          segmentsWithChildren.add(rollupParent)
+          if (segment !== rollupParent) {
+            childToParentMap.set(segment, rollupParent)
           }
         }
       })
@@ -1142,11 +1323,7 @@ export function prepareLineChartData(
   const { yearRange, viewMode, aggregationLevel } = filters
   const [startYear, endYear] = yearRange
 
-  // Get selected segments for aggregation
-  const advancedSegments = filters.advancedSegments || []
-  const selectedSegmentNames = advancedSegments
-    .filter((seg: any) => seg.type === filters.segmentType)
-    .map((seg: any) => seg.segment)
+  const selectedSegmentNames = getSelectedSegmentNamesForSegmentType(filters)
 
   // IMPORTANT: When user has EXPLICITLY selected segments (via Add Segment button),
   // we should NOT apply automatic Level 2 aggregation - we want to show the sub-segments individually
@@ -1155,10 +1332,7 @@ export function prepareLineChartData(
   // Determine effective aggregation level (same logic as filterData and prepareGroupedBarData)
   let effectiveAggregationLevel = aggregationLevel
   if (effectiveAggregationLevel === null || effectiveAggregationLevel === undefined) {
-    const segmentsFromSameType = advancedSegments.filter(
-      (seg: any) => seg.type === filters.segmentType
-    )
-    const hasSegmentsForCurrentType = segmentsFromSameType.length > 0
+    const hasSegmentsForCurrentType = selectedSegmentNames.length > 0
 
     if (!hasSegmentsForCurrentType) {
       // No segments selected for this segment type - default to Level 2 (show parent segments)
@@ -1178,14 +1352,10 @@ export function prepareLineChartData(
   const childToParentMap = new Map<string, string>()
   if (isLevel2 && viewMode === 'segment-mode') {
     records.forEach(record => {
-      const level1 = record.segment_hierarchy?.level_1
-      const level2 = record.segment_hierarchy?.level_2
       const segment = record.segment
-
-      if (level1 && level2 && level1.trim() !== '' && level2.trim() !== '') {
-        if (segment !== level1) {
-          childToParentMap.set(segment, level1)
-        }
+      const rollupParent = getLevel2AggregationParent(record)
+      if (rollupParent && segment !== rollupParent) {
+        childToParentMap.set(segment, rollupParent)
       }
     })
   }
@@ -1218,14 +1388,7 @@ export function prepareLineChartData(
         // When Level 1 segments are explicitly selected, group by the selected segment
         // This ensures each selected Level 1 segment appears as a separate line
         if (hasExplicitLevel1Selection) {
-          // Check if this record matches one of the selected segments
-          const matchedSegment = selectedSegmentNames.find(seg => {
-            // Direct match
-            if (record.segment === seg) return true
-            // Hierarchy match - if this is a child record of a selected segment
-            const hierarchy = record.segment_hierarchy
-            return hierarchy.level_1 === seg || hierarchy.level_2 === seg
-          })
+          const matchedSegment = findDeepestMatchingSelectedSegment(record, selectedSegmentNames)
 
           if (matchedSegment) {
             // If this is an aggregated record for a selected segment, use its value directly
@@ -1252,12 +1415,10 @@ export function prepareLineChartData(
           let matchedSegment: string | null = null
 
           for (const selectedSeg of selectedSegmentNames) {
-            if (record.segment === selectedSeg ||
-                hierarchy.level_1 === selectedSeg ||
-                hierarchy.level_2 === selectedSeg ||
-                hierarchy.level_3 === selectedSeg ||
-                hierarchy.level_4 === selectedSeg ||
-                hierarchy.level_5 === selectedSeg) {
+            if (
+              record.segment === selectedSeg ||
+              hierarchyMatchForFilter(record, selectedSeg, filters.segmentType)
+            ) {
               matchedSegment = selectedSeg
               break
             }
@@ -1365,11 +1526,7 @@ export function prepareTableData(
   const { yearRange, viewMode, aggregationLevel } = filters
   const [startYear, endYear] = yearRange
 
-  // Get selected segments
-  const advancedSegments = filters.advancedSegments || []
-  const selectedSegmentNames = advancedSegments
-    .filter((seg: any) => seg.type === filters.segmentType)
-    .map((seg: any) => seg.segment)
+  const selectedSegmentNames = getSelectedSegmentNamesForSegmentType(filters)
 
   // IMPORTANT: When user has EXPLICITLY selected segments (via Add Segment button),
   // we should NOT apply automatic Level 2 aggregation - we want to show the sub-segments individually
@@ -1378,10 +1535,7 @@ export function prepareTableData(
   // Determine effective aggregation level
   let effectiveAggregationLevel = aggregationLevel
   if (effectiveAggregationLevel === null || effectiveAggregationLevel === undefined) {
-    const segmentsFromSameType = advancedSegments.filter(
-      (seg: any) => seg.type === filters.segmentType
-    )
-    const hasSegmentsForCurrentType = segmentsFromSameType.length > 0
+    const hasSegmentsForCurrentType = selectedSegmentNames.length > 0
 
     if (!hasSegmentsForCurrentType) {
       effectiveAggregationLevel = 2
@@ -1398,14 +1552,10 @@ export function prepareTableData(
   const childToParentMap = new Map<string, string>()
   if (isLevel2 && viewMode === 'segment-mode') {
     records.forEach(record => {
-      const level1 = record.segment_hierarchy?.level_1
-      const level2 = record.segment_hierarchy?.level_2
       const segment = record.segment
-
-      if (level1 && level2 && level1.trim() !== '' && level2.trim() !== '') {
-        if (segment !== level1) {
-          childToParentMap.set(segment, level1)
-        }
+      const rollupParent = getLevel2AggregationParent(record)
+      if (rollupParent && segment !== rollupParent) {
+        childToParentMap.set(segment, rollupParent)
       }
     })
   }
@@ -1561,11 +1711,7 @@ export function prepareWaterfallData(
 ): Array<{ name: string; value: number; type: 'start' | 'positive' | 'negative' | 'end' }> {
   const [startYear, endYear] = filters.yearRange
 
-  // Get selected segments
-  const advancedSegments = filters.advancedSegments || []
-  const selectedSegmentNames = advancedSegments
-    .filter((seg: any) => seg.type === filters.segmentType)
-    .map((seg: any) => seg.segment)
+  const selectedSegmentNames = getSelectedSegmentNamesForSegmentType(filters)
 
   // IMPORTANT: When user has EXPLICITLY selected segments (via Add Segment button),
   // we should NOT apply automatic Level 2 aggregation - we want to show the sub-segments individually
@@ -1574,10 +1720,7 @@ export function prepareWaterfallData(
   // Determine effective aggregation level
   let effectiveAggregationLevel = filters.aggregationLevel
   if (effectiveAggregationLevel === null || effectiveAggregationLevel === undefined) {
-    const segmentsFromSameType = advancedSegments.filter(
-      (seg: any) => seg.type === filters.segmentType
-    )
-    const hasSegmentsForCurrentType = segmentsFromSameType.length > 0
+    const hasSegmentsForCurrentType = selectedSegmentNames.length > 0
 
     if (!hasSegmentsForCurrentType) {
       effectiveAggregationLevel = 2
@@ -1594,14 +1737,10 @@ export function prepareWaterfallData(
   const childToParentMap = new Map<string, string>()
   if (isLevel2 && filters.viewMode === 'segment-mode') {
     records.forEach(record => {
-      const level1 = record.segment_hierarchy?.level_1
-      const level2 = record.segment_hierarchy?.level_2
       const segment = record.segment
-
-      if (level1 && level2 && level1.trim() !== '' && level2.trim() !== '') {
-        if (segment !== level1) {
-          childToParentMap.set(segment, level1)
-        }
+      const rollupParent = getLevel2AggregationParent(record)
+      if (rollupParent && segment !== rollupParent) {
+        childToParentMap.set(segment, rollupParent)
       }
     })
   }
@@ -1784,11 +1923,7 @@ export function prepareIntelligentMultiLevelData(
     years.push(year)
   }
 
-  // Get explicitly selected segments from advancedSegments
-  const advancedSegments = (filters as any).advancedSegments || []
-  const selectedLevel1Segments = advancedSegments
-    .filter((seg: any) => seg.type === filters.segmentType)
-    .map((seg: any) => seg.segment)
+  const selectedLevel1Segments = getSelectedSegmentNamesForSegmentType(filters)
 
   // DEBUG: Log what records we received
   console.log('📊 prepareIntelligentMultiLevelData received:', {
@@ -1877,14 +2012,7 @@ export function prepareIntelligentMultiLevelData(
       // When Level 1 segments are explicitly selected, group by the selected segment
       // This ensures each selected Level 1 segment appears as a separate series
       if (hasExplicitLevel1Selection) {
-        // Check if this record matches one of the selected segments
-        const matchedSegment = selectedLevel1Segments.find((seg: string) => {
-          // Direct match
-          if (record.segment === seg) return true
-          // Hierarchy match - if this is a child record of a selected segment
-          const hierarchy = record.segment_hierarchy
-          return hierarchy.level_1 === seg || hierarchy.level_2 === seg
-        })
+        const matchedSegment = findDeepestMatchingSelectedSegment(record, selectedLevel1Segments)
 
         if (matchedSegment) {
           // If this is an aggregated record for a selected segment, use that segment as key
@@ -1940,22 +2068,26 @@ export function prepareIntelligentMultiLevelData(
       // Get ALL selected non-Global geographies (regions, countries, etc.)
       const selectedNonGlobal = geographies.filter(g => g !== 'Global')
 
-      // Calculate total from Global records
+      // Calculate total from Global records (sum all leaf paths under selected segment — not first leaf only)
       let globalTotal = 0
       segmentGroups.forEach((groupRecords) => {
-        const leafRecord = groupRecords.find(r => !r.is_aggregated)
-        if (leafRecord) {
-          globalTotal += leafRecord.time_series[year] || 0
-        } else {
-          const bestRecord = groupRecords.reduce((best, current) => {
-            if (!best) return current
-            const currentLevel = current.aggregation_level ?? 0
-            const bestLevel = best.aggregation_level ?? 0
-            return currentLevel < bestLevel ? current : best
-          }, null as DataRecord | null)
-          if (bestRecord) {
-            globalTotal += bestRecord.time_series[year] || 0
-          }
+        const aggregatedForSelection = groupRecords.find(
+          r =>
+            r.is_aggregated &&
+            selectedLevel1Segments.length > 0 &&
+            selectedLevel1Segments.includes(r.segment)
+        )
+        if (aggregatedForSelection) {
+          globalTotal += aggregatedForSelection.time_series[year] || 0
+          return
+        }
+        const seen = new Set<string>()
+        for (const r of groupRecords) {
+          if (r.is_aggregated) continue
+          const k = recordSeriesDedupeKey(r)
+          if (seen.has(k)) continue
+          seen.add(k)
+          globalTotal += r.time_series[year] || 0
         }
       })
 
@@ -2004,9 +2136,43 @@ export function prepareIntelligentMultiLevelData(
           // Use the aggregated record's value
           dataPoint[key] = aggregatedRecord.time_series[year] || 0
         } else {
-          // No aggregated record found - sum all child records
-          dataPoint[key] = groupRecords.reduce((sum, r) =>
-            sum + (r.time_series[year] || 0), 0
+          const seen = new Set<string>()
+          const uniqueLeaves = groupRecords.filter((r) => {
+            const k = recordSeriesDedupeKey(r)
+            if (seen.has(k)) return false
+            seen.add(k)
+            return true
+          })
+          dataPoint[key] = uniqueLeaves.reduce(
+            (sum, r) => sum + (r.time_series[year] || 0),
+            0
+          )
+        }
+      } else if (
+        viewMode === 'geography-mode' &&
+        hasExplicitLevel1Selection &&
+        !isRegionalSegmentType
+      ) {
+        // Grouping key is geography (e.g. Global), but filterData already narrowed rows to the
+        // selected segment subtree (e.g. Cross × Technology). Each row is a leaf path under that
+        // parent — we must SUM them. Using the first leaf was wrong (e.g. only Single-Plane ~662).
+        const aggregatedForSelection = groupRecords.find(
+          r => r.is_aggregated && selectedLevel1Segments.includes(r.segment)
+        )
+        if (aggregatedForSelection) {
+          dataPoint[key] = aggregatedForSelection.time_series[year] || 0
+        } else {
+          const seen = new Set<string>()
+          const uniqueLeaves = groupRecords.filter((r) => {
+            if (r.is_aggregated) return false
+            const k = recordSeriesDedupeKey(r)
+            if (seen.has(k)) return false
+            seen.add(k)
+            return true
+          })
+          dataPoint[key] = uniqueLeaves.reduce(
+            (sum, r) => sum + (r.time_series[year] || 0),
+            0
           )
         }
       } else if (isRegionalWithSelection) {
@@ -2065,6 +2231,17 @@ export function prepareIntelligentMultiLevelData(
         }
       }
     })
+
+    // Segment mode: every selected segment must have a numeric value per year. Source sheets often
+    // omit entire branches for volume (e.g. By Component has Hardware volume only — no Software/Services
+    // rows). Missing keys yield undefined in Recharts and can break the Y-axis / show a blank chart.
+    if (viewMode === 'segment-mode' && hasExplicitLevel1Selection && !isRegionalSegmentType) {
+      for (const seg of selectedLevel1Segments) {
+        if (dataPoint[seg] === undefined || dataPoint[seg] === null) {
+          dataPoint[seg] = 0
+        }
+      }
+    }
 
     return dataPoint
   })

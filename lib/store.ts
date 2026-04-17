@@ -315,7 +315,9 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
           ...(newFilters.yearRange !== undefined && { yearRange: newFilters.yearRange || [2026, 2033] }),
           ...(newFilters.dataType !== undefined && { dataType: newFilters.dataType || 'value' }),
           ...(newFilters.viewMode !== undefined && { viewMode: newFilters.viewMode || 'segment-mode' }),
-          ...(newFilters.businessType !== undefined && { businessType: newFilters.businessType }),
+          ...(Object.prototype.hasOwnProperty.call(newFilters, 'businessType') && {
+            businessType: newFilters.businessType,
+          }),
           // CRITICAL: Handle advancedSegments for sub-segment filtering
           ...((newFilters as any).advancedSegments !== undefined && { advancedSegments: (newFilters as any).advancedSegments || [] }),
           // Preserve aggregationLevel if not explicitly changed
@@ -354,7 +356,9 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
         ...(newFilters.yearRange !== undefined && { yearRange: newFilters.yearRange || [2026, 2033] }),
         ...(newFilters.dataType !== undefined && { dataType: newFilters.dataType || 'value' }),
         ...(newFilters.viewMode !== undefined && { viewMode: newFilters.viewMode || 'segment-mode' }),
-        ...(newFilters.businessType !== undefined && { businessType: newFilters.businessType }),
+        ...(Object.prototype.hasOwnProperty.call(newFilters, 'businessType') && {
+          businessType: newFilters.businessType,
+        }),
         // CRITICAL: Handle advancedSegments for sub-segment filtering
         ...((newFilters as any).advancedSegments !== undefined && { advancedSegments: (newFilters as any).advancedSegments || [] }),
         // Preserve aggregationLevel if not explicitly changed
